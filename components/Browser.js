@@ -1,39 +1,47 @@
 "use client";
 import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
+import { authFetch, post } from "./api";
 
 const GENRES = ["Action", "Adventure", "RPG", "Strategy", "Simulation", "Sports", "Racing", "Indie", "Casual", "Massively Multiplayer"];
-const NAV = [
-  ["/promo", "🏷️ Promotions"],
-  ["/catalogue", "📚 Catalogue"],
-  ["/gratuits-promo", "🎁 Devenus gratuits"],
-  ["/gratuits", "🆓 Toujours gratuits"],
-];
-const TITLES = { promo: "Jeux en promotion", all: "Tout le catalogue Steam", freepromo: "Jeux devenus gratuits (promo -100%)", free: "Jeux toujours gratuits" };
 
-export default function Browser({ mode }) {
-  const showPrice = mode === "promo" || mode === "all";
-  const [total, setTotal] = useState(null);
+export function Nav() {
+  return (
+    <nav className="nav">
+      <Link href="/">🎮 Jeux</Link>
+      <Link href="/alertes">🔔 Alertes</Link>
+    </nav>
+  );
+}
+
+export default function Browser() {
+  const [q, setQ] = useState("");
+  const [allSeries, setAllSeries] = useState(false);
   const [min, setMin] = useState(0);
   const [max, setMax] = useState(100); // 100 = illimité
-  const [sort, setSort] = useState(showPrice ? "Savings" : "Reviews");
+  const [sort, setSort] = useState("Savings");
   const [dir, setDir] = useState("desc");
-  const [q, setQ] = useState("");
   const [genre, setGenre] = useState("");
+  const [onlyFree, setOnlyFree] = useState(false);
   const [items, setItems] = useState([]);
   const [genres, setGenres] = useState({});
   const [page, setPage] = useState(0);
   const [more, setMore] = useState(false);
+  const [total, setTotal] = useState(null);
   const [loading, setLoading] = useState(false);
   const [fav, setFav] = useState([]);
   const [favItems, setFavItems] = useState([]);
   const [tab, setTab] = useState("all");
   const [err, setErr] = useState("");
   const [note, setNote] = useState("");
+  const [series, setSeries] = useState([]);
+  const [edit, setEdit] = useState(false);
+  const [newSeries, setNewSeries] = useState("");
   const fb = useRef(false);
 
   useEffect(() => {
     fetch("/api/list").then((r) => r.json()).then((d) => { setFav(d.list || []); if (d.error) setErr(d.error); });
+    fetch("/api/series").then((r) => r.json()).then((d) => setSeries(d.series || []));
   }, []);
 
   useEffect(() => {
@@ -43,24 +51,25 @@ export default function Browser({ mode }) {
   }, [tab, fav]);
 
   const toggleFav = async (id) => {
-    const action = fav.includes(id) ? "remove" : "add";
-    const post = (key) => fetch("/api/list", { method: "POST", headers: { "x-key": key }, body: JSON.stringify({ id, action }) });
-    let key = "";
-    try { key = localStorage.getItem("key") || ""; } catch {}
-    let r = await post(key);
-    if (r.status === 401) {
-      key = prompt("Mot de passe de la liste :") || "";
-      try { localStorage.setItem("key", key); } catch {}
-      r = await post(key);
-    }
+    const r = await post("/api/list", { id, action: fav.includes(id) ? "remove" : "add" });
     const d = await r.json();
     if (d.list) { setFav(d.list); setErr(""); } else setErr(d.error || "Erreur");
+  };
+
+  const editSeries = async (action, name) => {
+    const r = await post("/api/series", { action, name });
+    const d = await r.json();
+    if (d.series) { setSeries(d.series); setErr(""); } else setErr(d.error || "Erreur");
+    if (action === "add") setNewSeries("");
   };
 
   const load = useCallback(async (p, reset) => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ min, max, sort, dir, q, mode, genre, page: p, ...(p > 0 && fb.current ? { fb: 1 } : {}) });
+      const params = new URLSearchParams({ min, max, sort, dir, q, genre, page: p });
+      if (allSeries) params.set("all", 1);
+      if (onlyFree) params.set("free", 1);
+      if (p > 0 && fb.current) params.set("fb", 1);
       const r = await fetch(`/api/deals?${params}`);
       const d = await r.json();
       setErr(d.error || ""); setNote(d.note || ""); fb.current = !!d.fb;
@@ -68,33 +77,60 @@ export default function Browser({ mode }) {
       setMore(!!d.more); setPage(d.next ?? p + 1); setTotal(d.total ?? null);
       const ids = d.items.map((i) => i.id).slice(0, 60).join(",");
       if (ids) fetch(`/api/genres?ids=${ids}`).then((x) => x.json()).then((g) => setGenres((o) => ({ ...o, ...g })));
-    } catch (e) { setErr("Impossible de contacter le serveur"); }
+    } catch { setErr("Impossible de contacter le serveur"); }
     finally { setLoading(false); }
-  }, [min, max, sort, dir, q, mode, genre]);
+  }, [min, max, sort, dir, q, genre, allSeries, onlyFree]);
 
   useEffect(() => { const t = setTimeout(() => load(0, true), 500); return () => clearTimeout(t); }, [load]);
 
   const base = tab === "all" ? items : favItems.filter((i) => i.title.toLowerCase().includes(q.toLowerCase()));
-  const shown = base.filter((i) => !genre || tab === "fav" || mode !== "promo" || (genres[i.id] || []).includes(genre));
+  const shown = base.filter((i) => !genre || tab === "fav" || (genres[i.id] || []).includes(genre));
 
   return (
     <main>
-      <nav className="nav">
-        <Link href="/">🏠</Link>
-        {NAV.map(([h, l]) => <Link key={h} href={h}>{l}</Link>)}
-      </nav>
-      <h1>{TITLES[mode]}</h1>
+      <Nav />
+      <h1>🎮 Steam Promos</h1>
       <section className="filters">
         <label className="wide">Rechercher un jeu (avec ou sans promo)
-          <input type="text" placeholder="Call of Duty, GTA, Assassin's Creed…" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input type="text" placeholder="Call of Duty, GTA, Rust…" value={q} onChange={(e) => { setQ(e.target.value); setAllSeries(false); }} />
         </label>
-        {showPrice && (<>
-        <label>Réduction minimum : <b>{min === 0 ? "toutes (0%)" : `${min}% ou plus`}</b>
-          <input type="range" min="0" max="100" step="5" value={min} onChange={(e) => setMin(+e.target.value)} />
+
+        <div className="wide">
+          <div className="chips">
+            <button className={!allSeries && !q ? "chip on" : "chip"} onClick={() => { setAllSeries(false); setQ(""); }}>🌍 Toutes les promos</button>
+            <button className={allSeries ? "chip on" : "chip"} onClick={() => { setAllSeries(true); setQ(""); }}>⭐ Toutes mes séries</button>
+            {series.map((s) => (
+              <button key={s} className={!allSeries && q === s ? "chip on" : "chip"} onClick={() => { setAllSeries(false); setQ(s); }}>{s}</button>
+            ))}
+            <button className="chip" onClick={() => setEdit(!edit)}>✏️ Modifier les séries</button>
+          </div>
+          {edit && (
+            <div className="editbox">
+              <div className="chips">
+                {series.map((s) => <span key={s} className="chip">{s} <a onClick={() => editSeries("remove", s)}>✕</a></span>)}
+              </div>
+              <div className="row">
+                <input type="text" placeholder="Ajouter une série (ex: Minecraft Dungeons, Witcher…)" value={newSeries}
+                  onChange={(e) => setNewSeries(e.target.value)} onKeyDown={(e) => e.key === "Enter" && newSeries.trim() && editSeries("add", newSeries)} />
+                <button onClick={() => newSeries.trim() && editSeries("add", newSeries)}>Ajouter</button>
+                <button onClick={() => editSeries("reset")}>Réinitialiser</button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <label className="check wide">
+          <input type="checkbox" checked={onlyFree} onChange={(e) => setOnlyFree(e.target.checked)} />
+          🆓 Seulement les jeux gratuits (free-to-play)
         </label>
-        <label>Prix maximum : <b>{max >= 100 ? "illimité" : `${max} $`}</b>
-          <input type="range" min="0" max="100" step="1" value={max} onChange={(e) => setMax(+e.target.value)} />
-        </label>
+
+        {!onlyFree && (<>
+          <label>Réduction minimum : <b>{min === 0 ? "toutes (0%)" : `${min}% ou plus`}</b>
+            <input type="range" min="0" max="100" step="5" value={min} onChange={(e) => setMin(+e.target.value)} />
+          </label>
+          <label>Prix maximum : <b>{max >= 100 ? "illimité" : `${max} $`}</b>
+            <input type="range" min="0" max="100" step="1" value={max} onChange={(e) => setMax(+e.target.value)} />
+          </label>
         </>)}
         <label>Genre
           <select value={genre} onChange={(e) => setGenre(e.target.value)}>
@@ -104,8 +140,8 @@ export default function Browser({ mode }) {
         </label>
         <label>Trier par
           <select value={sort} onChange={(e) => setSort(e.target.value)}>
-            {showPrice && <option value="Savings">Pourcentage de réduction</option>}
-            {showPrice && <option value="Price">Prix</option>}
+            {!onlyFree && <option value="Savings">Pourcentage de réduction</option>}
+            {!onlyFree && <option value="Price">Prix</option>}
             <option value="Title">Nom (A-Z)</option>
             <option value="Reviews">Avis Steam</option>
             <option value="Release">Date de sortie</option>
@@ -127,8 +163,7 @@ export default function Browser({ mode }) {
       {err && <p className="count" style={{ color: "#ff7b72" }}>⚠️ {err}</p>}
       <p className="count">
         <b>{shown.length}</b> résultat{shown.length > 1 ? "s" : ""}{more && tab === "all" ? " (charger plus pour en voir d'autres)" : ""}
-        {total != null && mode !== "promo" && tab === "all" && ` · ${total.toLocaleString("fr-FR")} jeux Steam correspondent aux filtres de recherche`}
-        {tab === "all" && mode === "promo" && !q && " · Sans recherche, seuls les jeux en promo sont listés : tapez un nom pour voir aussi les jeux sans promo."}
+        {total != null && tab === "all" && ` · ${total.toLocaleString("fr-FR")} jeux Steam correspondent`}
       </p>
       <div className="grid">
         {shown.map((g) => (

@@ -24,3 +24,10 @@ button.on{background:#66c0f4;color:#0f1923}
 .nav a{background:#1b2838;color:#e6edf3;padding:8px 14px;border-radius:8px;text-decoration:none}
 .nav a:hover{background:#324a63}
 a.card.home{color:inherit;text-decoration:none;padding:8px}a.card.home:hover{background:#243a52}
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.chip{background:#243a52;color:#e6edf3;padding:6px 12px;border-radius:999px;font-size:13px}
+.chip.on{background:#66c0f4;color:#0f1923;font-weight:700}
+.chip a{cursor:pointer;margin-left:6px;color:#ff7b72}
+.editbox{margin-top:10px;display:flex;flex-direction:column;gap:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row input{flex:1;min-width:200px}
+label.check{flex-direction:row;align-items:center;gap:8px}label.check input{width:18px;height:18px}
