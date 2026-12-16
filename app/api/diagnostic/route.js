@@ -1,14 +1,14 @@
 import { NextResponse } from "next/server";
+import { headersFor } from "../../../lib/http";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
-const H = { "User-Agent": "Mozilla/5.0 (steam-deals)", Accept: "application/json" };
 
 async function test(name, url) {
   const t0 = Date.now();
   try {
-    const r = await fetch(url, { headers: H, cache: "no-store" });
+    const r = await fetch(url, { headers: headersFor(url), cache: "no-store" });
     const x = await r.text();
     return { name, url, status: r.status, ms: Date.now() - t0, sample: x.replace(/\s+/g, " ").slice(0, 160) };
   } catch (e) {
@@ -21,7 +21,7 @@ export async function GET() {
   const stores = await test("CheapShark - liste des boutiques", "https://www.cheapshark.com/api/1.0/stores");
   let epic = [];
   try {
-    const all = await (await fetch(stores.url, { headers: H, cache: "no-store" })).json();
+    const all = await (await fetch(stores.url, { headers: headersFor(stores.url), cache: "no-store" })).json();
     epic = all.filter((x) => /epic/i.test(x.storeName)).map((x) => ({ storeID: x.storeID, storeName: x.storeName, isActive: x.isActive }));
   } catch {}
   const id = (epic.find((x) => String(x.isActive) === "1") || epic[0])?.storeID;

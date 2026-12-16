@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { readJson } from "../../../lib/store";
 import { DEFAULT_SERIES } from "../../../lib/series";
+import { headersFor } from "../../../lib/http";
 
 export const maxDuration = 30;
 
-const H = { "User-Agent": "Mozilla/5.0 (steam-deals)", Accept: "application/json" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const thumb = (id) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${id}/header.jpg`;
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -37,7 +37,7 @@ async function getJson(url, ttl = 0) {
   if (hit && hit.exp > Date.now()) return hit.v;
   let r;
   for (let a = 0; ; a++) {
-    try { r = await fetch(url, { headers: H, cache: "no-store" }); } catch { throw new HttpError(url, 0, "", "réseau"); }
+    try { r = await fetch(url, { headers: headersFor(url), cache: "no-store" }); } catch { throw new HttpError(url, 0, "", "réseau"); }
     if (r.status === 429 && a < 2) { await sleep(1200 * (a + 1)); continue; } // on réessaie doucement
     break;
   }
@@ -182,8 +182,10 @@ export async function GET(req) {
     const noLimit = max >= 100;
     const store = ["steam", "epic", "both"].includes(sp.get("store")) ? sp.get("store") : "steam";
     const wantsSteam = store !== "epic", wantsEpic = store !== "steam";
-    const E = wantsEpic ? await getEpicId() : null;
-    const csStores = store === "steam" ? "1" : store === "epic" ? E : `1,${E}`;
+    let E = null, epicErr = null;
+    if (wantsEpic) { try { E = await getEpicId(); } catch (e) { epicErr = e; } }
+    const epicDown = wantsEpic && !E;
+    const csStores = store === "steam" || !E ? "1" : store === "epic" ? E : `1,${E}`;
     const epicDeals = async (extra) => {
       const a = await getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=${E}&pageSize=60&${extra}`);
       if (!Array.isArray(a)) throw new Error("CheapShark a renvoyé une réponse inattendue pour Epic.");
@@ -209,7 +211,7 @@ export async function GET(req) {
         const parts = await Promise.all([
           wantsSteam ? steamBrowse({ mode: "all", q: t, min: 0, max: 100, sort: "Reviews", dir: "desc", genre: "", start: 0, cap: single ? 100 : 40, maxSteps: single ? 3 : 1 }).then((r) => r.items).catch(bad) : [],
           single && wantsSteam ? steamSearch(t).catch((e) => { errors.push(e); return []; }) : [],
-          single || wantsEpic ? getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=${single ? csStores : E}&title=${encodeURIComponent(t)}&pageSize=60`, 600000)
+          (single && !(store === "epic" && !E)) || (!single && E) ? getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=${single ? csStores : E}&title=${encodeURIComponent(t)}&pageSize=60`, 600000)
             .then((a) => (Array.isArray(a) ? a.filter((d) => d.steamAppID || (E && String(d.storeID) === String(E))).map((d) => fromCS(d, E)) : [])).catch((e) => { errors.push(e); return []; }) : [],
         ]);
         let merged = parts.flat();
@@ -218,7 +220,7 @@ export async function GET(req) {
       });
       const map = new Map();
       lists.flat().forEach((i) => { if (!map.has(i.id)) map.set(i.id, { store: "steam", ...i }); });
-      if (!map.size && errors.length) throw errors[0];
+      if (!map.size && (errors.length || epicErr)) throw errors[0] || epicErr;
       const warnings = [];
       if (failed.size && map.size)
         warnings.push(`Steam a refusé temporairement certaines séries (${[...failed].join(", ")}) : trop de demandes d'un coup. La liste est donc incomplète. Patientez 1 à 2 minutes puis cliquez sur « Réessayer ».`);
@@ -231,7 +233,7 @@ export async function GET(req) {
       if (wantsSteam) r = await steamBrowse({ mode: "free", q: "", min: 0, max: 100, sort, dir, genre, start: page });
       if (wantsEpic && page === 0) {
         let ep;
-        try { ep = (await epicDeals("upperPrice=0&sortBy=Title")).filter((i) => Number(i.sale) === 0); }
+        try { if (!E) throw epicErr || new Error("Epic indisponible"); ep = (await epicDeals("upperPrice=0&sortBy=Title")).filter((i) => Number(i.sale) === 0); }
         catch { ep = await epicFreebies().catch(() => []); r.note = "Epic : seuls les jeux offerts cette semaine sont affichés (la source habituelle ne répond pas)."; }
         r = { ...r, items: [...ep, ...r.items] };
       }
@@ -245,6 +247,12 @@ export async function GET(req) {
         note: "Les promos viennent directement de Steam, car le site CheapShark ne répond pas depuis notre hébergeur. Le tri par réduction ne s'applique alors qu'aux jeux déjà chargés." });
     };
     if (sp.get("fb")) return await steamFallback(null);
+    if (store === "epic" && !E) {
+      try {
+        return NextResponse.json({ items: filterSort(await epicFreebies()), more: false, detail: epicErr?.message,
+          note: "La liste complète d'Epic est indisponible pour le moment : seuls les jeux Epic offerts cette semaine sont affichés." });
+      } catch { throw epicErr; }
+    }
     const csUrl = (extra) => `https://www.cheapshark.com/api/1.0/deals?storeID=${csStores}&pageSize=60&pageNumber=${page}${extra}`;
     let data, simplified = false;
     try {
@@ -267,7 +275,7 @@ export async function GET(req) {
     if (simplified) items = filterSort(items.filter((i) => i.savings > 0));
     const last = data[data.length - 1];
     const more = data.length === 60 && !(sort === "Savings" && dir === "desc" && Number(last.savings) < min);
-    return NextResponse.json({ items, more, next: page + 1, ...(simplified ? { note: "Le tri s'applique seulement aux jeux affichés sur cette page (limite de la source Epic)." } : {}) });
+    return NextResponse.json({ items, more, next: page + 1, ...(simplified ? { note: "Le tri s'applique seulement aux jeux affichés sur cette page (limite de la source Epic)." } : epicDown ? { note: "Epic est indisponible pour le moment : seuls les jeux Steam sont affichés." } : {}) });
   } catch (e) {
     return NextResponse.json({ items: [], more: false, error: explain(e), detail: e.message }, { status: 500 });
   }
