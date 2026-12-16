@@ -23,6 +23,7 @@ export default function Browser() {
   const [dir, setDir] = useState("desc");
   const [genre, setGenre] = useState("");
   const [onlyFree, setOnlyFree] = useState(false);
+  const [store, setStore] = useState("steam");
   const [items, setItems] = useState([]);
   const [genres, setGenres] = useState({});
   const [page, setPage] = useState(0);
@@ -34,6 +35,9 @@ export default function Browser() {
   const [tab, setTab] = useState("all");
   const [err, setErr] = useState("");
   const [note, setNote] = useState("");
+  const [detail, setDetail] = useState("");
+  const [warns, setWarns] = useState([]);
+  const [found, setFound] = useState(null);
   const [series, setSeries] = useState([]);
   const [edit, setEdit] = useState(false);
   const [newSeries, setNewSeries] = useState("");
@@ -66,25 +70,27 @@ export default function Browser() {
   const load = useCallback(async (p, reset) => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ min, max, sort, dir, q, genre, page: p });
+      const params = new URLSearchParams({ min, max, sort, dir, q, genre, store, page: p });
       if (allSeries) params.set("all", 1);
       if (onlyFree) params.set("free", 1);
       if (p > 0 && fb.current) params.set("fb", 1);
       const r = await fetch(`/api/deals?${params}`);
       const d = await r.json();
-      setErr(d.error || ""); setNote(d.note || ""); fb.current = !!d.fb;
+      setErr(d.error || ""); setDetail(d.detail || ""); setNote(d.note || ""); setWarns(d.warnings || []); setFound(d.found ?? null); fb.current = !!d.fb;
       setItems((prev) => (reset ? d.items : [...prev, ...d.items]));
       setMore(!!d.more); setPage(d.next ?? p + 1); setTotal(d.total ?? null);
-      const ids = d.items.map((i) => i.id).slice(0, 60).join(",");
+      const ids = d.items.map((i) => i.id).filter((x) => /^\d+$/.test(x)).slice(0, 60).join(",");
       if (ids) fetch(`/api/genres?ids=${ids}`).then((x) => x.json()).then((g) => setGenres((o) => ({ ...o, ...g })));
-    } catch { setErr("Impossible de contacter le serveur"); }
+    } catch { setErr("Impossible de contacter le site. Vérifiez votre connexion internet puis cliquez sur « Réessayer »."); setDetail(""); }
     finally { setLoading(false); }
-  }, [min, max, sort, dir, q, genre, allSeries, onlyFree]);
+  }, [min, max, sort, dir, q, genre, store, allSeries, onlyFree]);
 
   useEffect(() => { const t = setTimeout(() => load(0, true), 500); return () => clearTimeout(t); }, [load]);
 
   const base = tab === "all" ? items : favItems.filter((i) => i.title.toLowerCase().includes(q.toLowerCase()));
   const shown = base.filter((i) => !genre || tab === "fav" || (genres[i.id] || []).includes(genre));
+
+  const foundCount = tab === "all" ? (found ?? total ?? items.length) : favItems.length;
 
   return (
     <main>
@@ -132,6 +138,13 @@ export default function Browser() {
             <input type="range" min="0" max="100" step="1" value={max} onChange={(e) => setMax(+e.target.value)} />
           </label>
         </>)}
+        <label>Boutique
+          <select value={store} onChange={(e) => setStore(e.target.value)}>
+            <option value="steam">Steam</option>
+            <option value="epic">Epic Games Store</option>
+            <option value="both">Steam + Epic Games</option>
+          </select>
+        </label>
         <label>Genre
           <select value={genre} onChange={(e) => setGenre(e.target.value)}>
             <option value="">Tous</option>
@@ -160,10 +173,19 @@ export default function Browser() {
       </section>
 
       {note && <p className="count">ℹ️ {note}</p>}
-      {err && <p className="count" style={{ color: "#ff7b72" }}>⚠️ {err}</p>}
-      <p className="count">
-        <b>{shown.length}</b> résultat{shown.length > 1 ? "s" : ""}{more && tab === "all" ? " (charger plus pour en voir d'autres)" : ""}
-        {total != null && tab === "all" && ` · ${total.toLocaleString("fr-FR")} jeux Steam correspondent`}
+      {warns.map((w) => <p key={w} className="count">ℹ️ {w}</p>)}
+      {err && (
+        <div className="errbox">
+          <p>⚠️ {err}</p>
+          <button onClick={() => load(0, true)}>🔄 Réessayer</button>
+          {detail && <details><summary>Détails techniques (à envoyer au développeur si le problème continue)</summary><code>{detail}</code></details>}
+        </div>
+      )}
+      <p className="stats">
+        <span>🔎 Jeux trouvés : <b>{foundCount.toLocaleString("fr-FR")}</b></span>
+        <span>👁️ Jeux affichés : <b>{shown.length.toLocaleString("fr-FR")}</b></span>
+        {tab === "all" && more && <small>Cliquez sur « Charger plus » pour voir la suite.</small>}
+        {!(tab === "all" && more) && foundCount > shown.length && <small>{foundCount - shown.length} jeu(x) masqué(s) par vos filtres (réduction minimum, prix, genre).</small>}
       </p>
       <div className="grid">
         {shown.map((g) => (
@@ -173,13 +195,14 @@ export default function Browser() {
               <h3>{g.title}</h3>
               <small>{(genres[g.id] || []).join(" · ")}</small>
               <div className="price">
+                <span className="tag">{g.store === "epic" ? "Epic" : "Steam"}</span>
                 {g.savings > 0 && <span className="badge">-{g.savings}%</span>}
                 {g.savings > 0 && <s>{g.normal} $</s>}
                 <b>{g.sale == null ? "Prix indisponible" : Number(g.sale) === 0 ? "Gratuit" : `${g.sale} $`}</b>
               </div>
               <div className="actions">
-                <a href={`https://store.steampowered.com/app/${g.id}`} target="_blank" rel="noreferrer">Voir sur Steam</a>
-                <button onClick={() => toggleFav(g.id)}>{fav.includes(g.id) ? "⭐" : "☆"}</button>
+                <a href={g.url || `https://store.steampowered.com/app/${g.id}`} target="_blank" rel="noreferrer">{g.store === "epic" ? "Voir sur Epic" : "Voir sur Steam"}</a>
+                {/^\d+$/.test(g.id) && <button onClick={() => toggleFav(g.id)}>{fav.includes(g.id) ? "⭐" : "☆"}</button>}
               </div>
             </div>
           </article>
