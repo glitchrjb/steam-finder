@@ -12,7 +12,8 @@ const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // ---------- Erreurs réseau, expliquées en français simple ----------
 class HttpError extends Error {
   constructor(url, status, body, kind) {
-    super(`${new URL(url).host} → ${kind || `HTTP ${status}`}${body ? ` : ${String(body).replace(/\s+/g, " ").slice(0, 160)}` : ""}`);
+    const u = new URL(url);
+    super(`${u.host}${u.pathname}${u.search} → ${kind || `HTTP ${status}`}${body ? ` : ${String(body).replace(/\s+/g, " ").slice(0, 160)}` : ""}`);
     this.host = new URL(url).host; this.status = status; this.kind = kind;
   }
 }
@@ -22,6 +23,7 @@ function explain(e) {
   const s = siteName(e.host);
   if (e.kind === "réseau") return `Impossible de joindre ${s} (problème de connexion). Réessayez dans un instant.`;
   if (e.kind === "format") return `${s} a répondu d'une façon que le site ne comprend pas (il a peut-être changé son fonctionnement). Réessayez plus tard.`;
+  if (e.status === 400) return `${s} a refusé notre demande (erreur 400 = « demande incorrecte » : notre site a envoyé une requête que ${s} ne comprend pas ou ne gère plus). Ce n'est pas de votre faute. Essayez avec une autre boutique ou réessayez plus tard.`;
   if (e.status === 429) return `${s} nous demande de ralentir (erreur 429 = « trop de demandes en peu de temps »). Ce n'est pas un problème de votre côté : patientez 1 à 2 minutes, puis cliquez sur « Réessayer ».`;
   if (e.status === 403) return `${s} refuse l'accès à notre serveur (erreur 403). Il bloque parfois les serveurs d'hébergement. Réessayez plus tard.`;
   if (e.status >= 500) return `${s} a un problème de son côté (erreur ${e.status}). Réessayez dans quelques minutes.`;
@@ -65,7 +67,9 @@ let epicIdCache = null;
 async function getEpicId() {
   if (epicIdCache) return epicIdCache;
   const list = await getJson("https://www.cheapshark.com/api/1.0/stores", 3600000);
-  const e = Array.isArray(list) && list.find((x) => /epic/i.test(x.storeName));
+  const eps = Array.isArray(list) ? list.filter((x) => /epic/i.test(x.storeName)) : [];
+  const active = eps.filter((x) => String(x.isActive) === "1");
+  const e = active.find((x) => /^epic games store$/i.test(x.storeName)) || active[0] || eps[0];
   if (!e) throw new Error("Epic Games Store introuvable dans la liste de CheapShark.");
   return (epicIdCache = e.storeID);
 }
@@ -144,6 +148,19 @@ async function steamApp(id) {
   return { id: String(id), title: d.name, store: "steam", savings: po?.discount_percent || 0, sale: po ? (po.final / 100).toFixed(2) : "0.00", normal: po ? (po.initial / 100).toFixed(2) : "0.00", rating: 0, thumb: thumb(id) };
 }
 
+// Jeux Epic offerts en ce moment (source officielle d'Epic, utilisée si CheapShark échoue)
+async function epicFreebies() {
+  const j = await getJson("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US", 1800000);
+  const els = j?.data?.Catalog?.searchStore?.elements || [];
+  return els.filter((e) => e.promotions?.promotionalOffers?.[0]?.promotionalOffers?.length && e.price?.totalPrice?.discountPrice === 0 && e.price.totalPrice.originalPrice > 0)
+    .map((e) => {
+      const slug = e.productSlug || e.urlSlug || e.catalogNs?.mappings?.[0]?.pageSlug;
+      const img = (e.keyImages || []).find((k) => /Thumbnail|OfferImageWide/.test(k.type)) || e.keyImages?.[0];
+      return { id: `epic-${e.id}`, store: "epic", title: e.title, savings: 100, normal: (e.price.totalPrice.originalPrice / 100).toFixed(2), sale: "0.00", rating: 0,
+        thumb: img?.url, thumb2: img?.url, url: slug ? `https://store.epicgames.com/en-US/p/${slug.replace(/\/home$/, "")}` : "https://store.epicgames.com/en-US/free-games" };
+    });
+}
+
 const KEY = { Savings: "savings", Price: "sale", Title: "title", Reviews: "rating", Metacritic: "rating" };
 
 export async function GET(req) {
@@ -213,7 +230,9 @@ export async function GET(req) {
       let r = { items: [], more: false, next: 0, total: null };
       if (wantsSteam) r = await steamBrowse({ mode: "free", q: "", min: 0, max: 100, sort, dir, genre, start: page });
       if (wantsEpic && page === 0) {
-        const ep = (await epicDeals("upperPrice=0&sortBy=Title")).filter((i) => Number(i.sale) === 0);
+        let ep;
+        try { ep = (await epicDeals("upperPrice=0&sortBy=Title")).filter((i) => Number(i.sale) === 0); }
+        catch { ep = await epicFreebies().catch(() => []); r.note = "Epic : seuls les jeux offerts cette semaine sont affichés (la source habituelle ne répond pas)."; }
         r = { ...r, items: [...ep, ...r.items] };
       }
       return NextResponse.json(r);
@@ -226,15 +245,29 @@ export async function GET(req) {
         note: "Les promos viennent directement de Steam, car le site CheapShark ne répond pas depuis notre hébergeur. Le tri par réduction ne s'applique alors qu'aux jeux déjà chargés." });
     };
     if (sp.get("fb")) return await steamFallback(null);
-    let data;
+    const csUrl = (extra) => `https://www.cheapshark.com/api/1.0/deals?storeID=${csStores}&pageSize=60&pageNumber=${page}${extra}`;
+    let data, simplified = false;
     try {
-      data = await getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=${csStores}&onSale=1&pageSize=60&pageNumber=${page}&sortBy=${sort}&desc=${dir === "desc" ? 1 : 0}${noLimit ? "" : `&upperPrice=${max}`}`);
+      try { data = await getJson(csUrl(`&onSale=1&sortBy=${sort}&desc=${dir === "desc" ? 1 : 0}${noLimit ? "" : `&upperPrice=${max}`}`)); }
+      catch (e) { // erreur 400 (Epic) : on réessaie avec une demande plus simple, puis on filtre nous-mêmes
+        if (store === "steam" || !(e instanceof HttpError) || e.status !== 400) throw e;
+        data = await getJson(csUrl("")); simplified = true;
+      }
       if (!Array.isArray(data)) throw new HttpError("https://www.cheapshark.com/", 200, JSON.stringify(data), "format");
-    } catch (e) { if (store === "epic") throw e; return await steamFallback(e); }
-    const items = data.filter((d) => (store !== "steam" || d.steamAppID) && Number(d.savings) >= min).map((d) => fromCS(d, E));
+    } catch (e) {
+      if (store === "epic") {
+        try {
+          return NextResponse.json({ items: filterSort(await epicFreebies()), more: false, detail: e.message,
+            note: "CheapShark ne gère pas Epic pour le moment : seuls les jeux Epic offerts cette semaine sont affichés." });
+        } catch { throw e; }
+      }
+      return await steamFallback(e);
+    }
+    let items = data.filter((d) => (store !== "steam" || d.steamAppID) && Number(d.savings) >= min).map((d) => fromCS(d, E));
+    if (simplified) items = filterSort(items.filter((i) => i.savings > 0));
     const last = data[data.length - 1];
     const more = data.length === 60 && !(sort === "Savings" && dir === "desc" && Number(last.savings) < min);
-    return NextResponse.json({ items, more, next: page + 1 });
+    return NextResponse.json({ items, more, next: page + 1, ...(simplified ? { note: "Le tri s'applique seulement aux jeux affichés sur cette page (limite de la source Epic)." } : {}) });
   } catch (e) {
     return NextResponse.json({ items: [], more: false, error: explain(e), detail: e.message }, { status: 500 });
   }
